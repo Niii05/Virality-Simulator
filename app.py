@@ -8,13 +8,6 @@ from pathlib import Path
 
 import streamlit as st
 
-# Streamlit Cloud exposes configured values through st.secrets, not process env.
-try:
-    copy_streamlit_secrets_to_environment(st.secrets)
-except Exception:
-    # Local runs may not have a secrets.toml configured.
-    pass
-
 from core import llm
 from core.scoring import confidence_for_display, score_interval
 
@@ -83,6 +76,15 @@ from ui_helpers import (
     sound_score_gap,
     selected_result_path as resolve_selected_result_path,
 )
+
+# Run on every Streamlit script execution, before any pipeline/model call.
+# Streamlit Cloud exposes flat configured secrets (including GEMINI_API_KEY) here.
+try:
+    copy_streamlit_secrets_to_environment(st.secrets)
+except Exception:
+    # Local runs may not have a secrets.toml configured.
+    pass
+
 from ui_theme import (
     CSS,
     audience_tile_style_html,
