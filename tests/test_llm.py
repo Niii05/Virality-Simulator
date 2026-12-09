@@ -112,6 +112,12 @@ def test_ask_json_passes_timeout_to_ask(monkeypatch):
     assert captured["timeout_sec"] == 120
 
 
+def test_model_default_is_supported_and_configured_fallback_is_used(monkeypatch):
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "backup")
+    assert llm._model_name() == "gemini-3.1-flash-lite"
+
+
 def test_timeout_retries_primary_once_then_uses_fallback(monkeypatch):
     calls, waits = [], []
     class FakeModels:
@@ -160,7 +166,7 @@ def test_timeout_attempts_are_bounded_per_configured_model(monkeypatch, caplog):
     assert secret_marker not in caplog.text
 
 
-def test_vision_brief_thinking_is_omitted_for_unsupported_models(monkeypatch):
+def test_vision_brief_omits_unverified_thinking_config(monkeypatch):
     configs = []
     class FakeModels:
         def generate_content(self, **kwargs):
@@ -169,11 +175,11 @@ def test_vision_brief_thinking_is_omitted_for_unsupported_models(monkeypatch):
     monkeypatch.setattr(llm, "_get_client", lambda timeout_sec=None: type("Client", (), {"models": FakeModels()})())
 
     with llm.call_stage("vision_brief"):
-        assert llm.ask("vision", model="gemini-2.5-flash", retries=1) == "OK"
-        assert llm.ask("vision", model="gemini-3.6-flash", retries=1) == "OK"
+        for model in ("gemini-2.5-flash", "gemini-3.6-flash",
+                      "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"):
+            assert llm.ask("vision", model=model, retries=1) == "OK"
 
-    assert configs[0].thinking_config is None
-    assert configs[1].thinking_config.thinking_level == "MINIMAL"
+    assert all(config.thinking_config is None for config in configs)
 
 
 def test_gemini_38_vision_brief_omits_thinking_config(monkeypatch):

@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ import importlib
 from pathlib import Path
 
 from ui_helpers import (
+    copy_streamlit_secrets_to_environment,
     AUDIENCE_SCORE_THRESHOLD,
     NICHE_CATEGORIES,
     RUN_STAGES,
@@ -751,3 +753,17 @@ def test_chat_bubble_escapes_every_result_text_field():
     assert '<script>' not in markup
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in markup
     assert "Wave &lt;1&gt;" in markup
+
+
+def test_streamlit_secrets_are_copied_to_environment(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_FALLBACK_MODEL", raising=False)
+    copy_streamlit_secrets_to_environment({
+        "GEMINI_API_KEY": "mock-key",
+        "GEMINI_MODEL": "gemini-3.1-flash-lite",
+        "GEMINI_FALLBACK_MODEL": "gemini-3.5-flash-lite",
+    })
+    assert os.environ["GEMINI_MODEL"] == "gemini-3.1-flash-lite"
+    assert os.environ["GEMINI_FALLBACK_MODEL"] == "gemini-3.5-flash-lite"
+    assert os.environ["GEMINI_API_KEY"] == "mock-key"

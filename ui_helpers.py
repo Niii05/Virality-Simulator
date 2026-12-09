@@ -9,6 +9,13 @@ import re
 from pathlib import Path
 
 
+def copy_streamlit_secrets_to_environment(secrets):
+    """Expose model settings configured in Streamlit Cloud to provider code."""
+    for name in ("GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_FALLBACK_MODEL"):
+        if name in secrets and secrets[name] is not None:
+            os.environ[name] = str(secrets[name])
+
+
 def is_incomplete(result):
     """Whether a saved result lacks a finished final score."""
     return result.get("complete") is False or result.get("final_score") is None

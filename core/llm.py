@@ -71,7 +71,7 @@ def _get_client(timeout_sec=None):
 
 
 def _model_name():
-    return os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+    return os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.1-flash-lite"
 
 
 def _canonical_model_name(model):
@@ -89,10 +89,6 @@ def _timeout_seconds():
         raise RuntimeError("LLM_TIMEOUT_SEC must be a positive number.")
     return seconds
 
-
-def _supports_minimal_thinking(model):
-    model_name = str(model).rsplit("/", 1)[-1].lower()
-    return re.match(r"^gemini-3(?:[.-])", model_name) is not None
 
 
 def _status_code(error):
@@ -335,11 +331,8 @@ def ask(prompt, images=None, json_mode=False, temperature=0.7, retries=3,
         if not explicit_model and _circuit_open(model):
             model_index += 1
             continue
+        # Omit optional thinking settings unless model-specific SDK support is verified.
         thinking_config = None
-        if (_CALL_STAGE.get() == "vision_brief"
-                and _canonical_model_name(model) != "gemini-3.8-flash"
-                and _supports_minimal_thinking(model)):
-            thinking_config = types.ThinkingConfig(thinking_level="MINIMAL")
         generation_config = types.GenerateContentConfig(
             temperature=temperature,
             response_mime_type="application/json" if json_mode else None,

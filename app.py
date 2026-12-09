@@ -7,7 +7,22 @@ from html import escape
 from pathlib import Path
 
 import streamlit as st
+
+# Streamlit Cloud exposes configured values through st.secrets, not process env.
+try:
+    copy_streamlit_secrets_to_environment(st.secrets)
+except Exception:
+    # Local runs may not have a secrets.toml configured.
+    pass
+
+from core import llm
 from core.scoring import confidence_for_display, score_interval
+
+print(
+    "Resolved Gemini models: primary=%s fallback=%s"
+    % (llm._model_name(), os.getenv("GEMINI_FALLBACK_MODEL", "").strip() or "(none)"),
+    file=sys.stderr,
+)
 
 from demo_history import load_demo_history_items
 from game_html import game_html as build_game_html
@@ -63,6 +78,7 @@ from ui_helpers import (
     stage_pill_states,
     stage_progress_percent,
     should_show_last_run_warning,
+    copy_streamlit_secrets_to_environment,
     wider_audience_label,
     sound_score_gap,
     selected_result_path as resolve_selected_result_path,
@@ -607,6 +623,10 @@ def _monitor_pipeline():
     st.session_state["last_run_failed"] = process_failed
     st.session_state["last_run_error_count"] = error_count
     st.session_state["last_run_vision_brief_failed"] = vision_brief_failed
+    vision_errors = (output_result or {}).get("errors", []) if isinstance(output_result, dict) else []
+    st.session_state["last_run_vision_brief_error"] = next(
+        (item.get("error") for item in vision_errors
+         if isinstance(item, dict) and item.get("stage") == "vision_brief"), "")
     terminal_marker = pipeline_terminal_status(log_text) or {}
     st.session_state["last_run_terminal_status"] = {
         "process": "error" if process.returncode != 0 else "normal",
@@ -635,7 +655,8 @@ if not active_run and should_show_last_run_warning(
     result,
 ):
     if st.session_state.get("last_run_vision_brief_failed"):
-        st.warning(f"vision brief failed, rerun. Errors: {st.session_state.get('last_run_error_count', 0)}")
+        reason = st.session_state.get("last_run_vision_brief_error", "Vision brief failed")
+        st.warning(f"Vision brief failed: {reason}. Check the call log below for retry and fallback attempts.")
     else:
         st.warning(f"Incomplete run, rerun needed. Errors: {st.session_state.get('last_run_error_count', 0)}")
     log_tail = st.session_state.get("demo_log_tail") or last_log_lines(
@@ -677,7 +698,12 @@ if is_incomplete(result):
         for item in errors or []
     )
     if vision_brief_failed:
-        st.warning(f"vision brief failed, rerun. Errors: {error_count}")
+        vision_error = next(
+            (item.get("error") for item in errors or []
+             if isinstance(item, dict) and item.get("stage") == "vision_brief"),
+            result.get("tier_note", "Vision brief failed"),
+        )
+        st.warning(f"Vision brief failed: {vision_error}. Check the call log below for retry and fallback attempts.")
     else:
         st.warning(f"Incomplete run, rerun needed. Errors: {error_count}")
     if str(selected_file) == st.session_state.get("last_run_result_path"):
