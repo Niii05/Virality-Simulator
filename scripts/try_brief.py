@@ -67,6 +67,7 @@ def _print_call_summary(events):
 
 
 def main(video_path, persona_count=3, seed=None):
+    llm.reset_model_routing()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     event_start = len(llm.CALL_EVENTS)
     with llm.call_stage("audio_brief"):

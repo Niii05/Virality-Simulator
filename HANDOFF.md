@@ -1,35 +1,33 @@
-﻿# Virality Simulator Handoff
+# Virality Simulator Handoff
 
-## Demo history
+## Current task: model fallback and user-facing failure messages
 
-- Added five approved saved result JSON files under `demo_results/` for Community Cloud history.
-- The app loads those files directly without invoking the analysis pipeline or Gemini.
-- Demo items join the existing local history list. Exact payload duplicates already present in local history are omitted using a stable JSON fingerprint.
-- Demo tiles are labeled `Saved demo analysis` and are not renameable.
-- Source result payloads were copied byte for byte. No video, frame, log, API key, or separate upload metadata files were added.
+- `core/llm.py`: 404, 403, and 429 quota-exhaustion errors immediately mark a model unavailable and switch to the configured fallback. The fallback is remembered for subsequent model calls in the analysis; routing/unavailable state is reset at the start of a new pipeline or `try_brief` run.
+- Retries are limited to timeouts, HTTP 500/503, and 429 errors that expose a retry delay. Retry waits use exponential backoff (or the provider-supplied 429 delay). Other 429 errors report a rate limit without retrying.
+- When both configured models fail, the exception identifies model unavailability, rate limiting, or timeout. The incomplete vision-brief result also shows a specific user-facing tier note.
+- `CALL_EVENTS` marks retry/fallback attempts, and `scripts/try_brief.py`'s Extra call explanation uses those entries.
+- Added mocked tests for immediate fallback and remembered routing on 404/403/free-tier quota exhaustion, retry/no-retry 429 behavior, both-model errors, and user-facing message categories.
 
 ## Files changed
 
-- `app.py`: load saved demo history alongside existing local history; uniquely identify and label demo items.
-- `demo_history.py`: validate saved result payloads, derive display data, and deduplicate by payload fingerprint.
-- `tests/test_demo_history.py`: cover the exact five files, payload preservation, confidence display, and duplicate handling.
-- `demo_results/result3.json`
-- `demo_results/result4.json`
-- `demo_results/result6b.json`
-- `demo_results/result_ui_4205f564da77423dbc619e87b222c27c.json`
-- `demo_results/result_ui_84746f80427b41d6bcf033e194058539.json`
-- `HANDOFF.md`: refreshed.
+- `core/llm.py`
+- `core/pipeline.py`
+- `scripts/try_brief.py`
+- `tests/test_llm.py`
+- `tests/test_phase2.py`
+- `tests/test_model_fallback.py`
+- `tests/test_pipeline_failure_messages.py`
+- `HANDOFF.md`
 
 ## Verification
 
 ```powershell
-.\venv\Scripts\python.exe -m pytest tests\test_demo_history.py tests\test_ui_helpers.py -q
 .\venv\Scripts\python.exe -m pytest -q
 ```
 
-Results: focused checks passed (101 tests); full suite passed (295 tests). Confirmed exactly five JSON files are present in `demo_results/`, each byte identical to its approved source result.
+Result: **303 passed**.
 
-## Not verified / remaining limitation
+## Not verified / known gaps
 
-- A live Streamlit Community Cloud session was not available, so the hosted page itself was not inspected. The app history loader and the exact five-entry set are covered locally; deployment must include the tracked `demo_results/` directory.
-- History still shows at most eight entries until the user selects `Show all`, consistent with existing history behavior.
+- No live Gemini request was made for this change; provider errors are covered with mocked exceptions.
+- Free-tier quota detection depends on quota wording in the provider exception message; provider wording changes may need additional matching cases.

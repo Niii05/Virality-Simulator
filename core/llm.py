@@ -30,6 +30,7 @@ _circuit_lock = threading.Lock()
 _model_failures = {}
 _model_circuit_until = {}
 _unavailable_models = set()
+_active_fallback_model = None
 API_CALL_COUNT = 0
 CALL_EVENTS = []
 _CALL_STAGE = ContextVar("llm_call_stage", default="unspecified")
@@ -122,7 +123,8 @@ def _is_timeout(error):
 
 def _is_retryable(error):
     status = _status_code(error)
-    return _is_timeout(error) or status == 429 or (status is not None and 500 <= status <= 599)
+    return (_is_timeout(error) or status in (500, 503)
+            or (status == 429 and _retry_after_seconds(error) is not None))
 
 
 def _redact_error(error):
@@ -134,8 +136,13 @@ def _redact_error(error):
 
 
 def _daily_quota_exhausted(error):
-    message = str(error).lower()
-    return any(token in message for token in ("per_day", "per day", "daily quota", "quota for today", "requests_per_day"))
+    message = str(error).lower().replace("_", " ")
+    return (any(token in message for token in (
+        "per day", "daily quota", "quota for today", "requests per day",
+        "no free tier quota", "no free-tier quota",
+    )) or bool(re.search(r"(?:quota|limit)[^.;]{0,40}(?:=|:|is)\s*0(?:\D|$)", message))
+        or ("free tier" in message or "free-tier" in message)
+        and bool(re.search(r"(?:quota|limit)[^.;]{0,40}(?:0|none|no)", message)))
 
 
 def _retry_after_seconds(error):
@@ -198,6 +205,13 @@ def _note_model_success(model):
         _model_circuit_until.pop(model, None)
 
 
+def reset_model_routing():
+    """Reset run-scoped fallback and unavailable-model state before a new analysis."""
+    global _active_fallback_model
+    _active_fallback_model = None
+    _unavailable_models.clear()
+
+
 @contextmanager
 def call_stage(stage):
     """Attach a safe stage label to every provider attempt made in this block."""
@@ -256,9 +270,13 @@ def _raise_provider_error(error, model=None):
     if status == 401:
         raise RuntimeError(f"Gemini authentication failed (401; {detail}). Check GEMINI_API_KEY.") from error
     if status == 403:
-        raise RuntimeError(f"Gemini access was denied (403; {detail}). Check API key permissions.") from error
+        raise RuntimeError(f"Model unavailable: Gemini model {model!r} is not permitted (403; {detail}).") from error
     if status == 404:
-        raise RuntimeError(f"Gemini model {model!r} was not found (404; {detail}).") from error
+        raise RuntimeError(f"Model unavailable: Gemini model {model!r} was not found (404; {detail}).") from error
+    if status == 429 and _daily_quota_exhausted(error):
+        raise RuntimeError(f"Model unavailable: free-tier quota is exhausted for Gemini model {model!r} (429; {detail}).") from error
+    if status == 429:
+        raise RuntimeError(f"Rate limit reached for Gemini model {model!r} (429; {detail}).") from error
     raise RuntimeError(
         f"Gemini request failed ({type(error).__name__}: {_redact_error(error)})"
     ) from error
@@ -268,6 +286,7 @@ def ask(prompt, images=None, json_mode=False, temperature=0.7, retries=3,
         audio_path=None, model=None, timeout_sec=None, response_json_schema=None,
         retry_cap=3):
     """Send a prompt and optional JPEG images to the configured model."""
+    global _active_fallback_model
     parts = [prompt]
     for path in images or []:
         data = Path(path).read_bytes()
@@ -286,8 +305,11 @@ def ask(prompt, images=None, json_mode=False, temperature=0.7, retries=3,
         raise ValueError("timeout_sec must be a positive number.")
     attempts = min(max(1, int(retries)), max(1, int(retry_cap)))
     explicit_model = model is not None
+    using_active_fallback = not explicit_model and bool(_active_fallback_model)
     if explicit_model:
         models = [str(model)]
+    elif _active_fallback_model:
+        models = [_active_fallback_model]
     else:
         models = [_model_name()]
         fallback = (os.getenv("GEMINI_FALLBACK_MODEL", "").strip()
@@ -295,9 +317,10 @@ def ask(prompt, images=None, json_mode=False, temperature=0.7, retries=3,
         if fallback and all(_canonical_model_name(fallback) != _canonical_model_name(item)
                             for item in models):
             models.append(fallback)
-    if models and _circuit_open(models[0]):
+    if not explicit_model and models and _circuit_open(models[0]):
         logging.getLogger(__name__).warning("Model circuit open model=%s; routing directly to fallback", models[0])
         models = models[1:]
+        using_active_fallback = True
         if not models:
             raise RuntimeError("Gemini model circuit is open and no fallback model is configured.")
     model_index = 0
@@ -309,7 +332,7 @@ def ask(prompt, images=None, json_mode=False, temperature=0.7, retries=3,
                 models.append(models[0])
             model_index += 1
             continue
-        if _circuit_open(model):
+        if not explicit_model and _circuit_open(model):
             model_index += 1
             continue
         thinking_config = None
@@ -335,38 +358,38 @@ def ask(prompt, images=None, json_mode=False, temperature=0.7, retries=3,
                 response = client.models.generate_content(
                     model=model, contents=parts, config=generation_config
                 )
-                reason = "fallback" if model_index else ("retry" if attempt else "initial")
+                reason = "retry" if attempt else ("fallback" if model_index or using_active_fallback else "initial")
                 _record_call(model, attempt + 1, time.perf_counter() - call_started, "OK", reason)
                 _note_model_success(model)
                 return response.text
             except Exception as error:
-                reason = "fallback" if model_index else ("retry" if attempt else "initial")
+                reason = "retry" if attempt else ("fallback" if model_index or using_active_fallback else "initial")
                 call_status = _call_status(error)
                 status = _status_code(error)
                 _record_call(model, attempt + 1, time.perf_counter() - call_started,
                              call_status, reason)
+                error_message = _redact_error(error)
+                if call_status == "OTHER":
+                    error_message = error_message[:200]
                 logging.getLogger(__name__).error(
                     "Model request error stage=%s model=%s attempt=%s http_status=%s classification=%s error=%s: %s",
                     _CALL_STAGE.get(), model, attempt + 1, status, call_status,
-                    type(error).__name__, _redact_error(error),
+                    type(error).__name__, error_message,
                 )
                 _note_model_failure(model)
                 model_circuit_open = _circuit_open(model)
-                if status == 404:
+                model_unavailable = (
+                    status in (404, 403)
+                    or (status == 429 and _daily_quota_exhausted(error))
+                )
+                if model_unavailable:
                     _unavailable_models.add(model)
-                    logging.getLogger(__name__).warning("Skipping unavailable Gemini model=%s", model)
                     if not explicit_model and model_index == 0 and len(models) > 1:
-                        break
-                    if not explicit_model and model_index > 0 and models[0] not in _unavailable_models:
-                        models.append(models[0])
+                        _active_fallback_model = models[1]
                         break
                     _raise_provider_error(error, model)
-                if status in (401, 403):
+                if status == 401:
                     _raise_provider_error(error, model)
-                if status == 429 and _daily_quota_exhausted(error):
-                    raise RuntimeError(f"Gemini daily quota is exhausted; stopping retries. Original error: {type(error).__name__}: {_redact_error(error)}") from error
-                if status == 503 and model_index == 0 and len(models) > 1:
-                    break
                 if model_circuit_open:
                     if model_index + 1 < len(models):
                         break
@@ -376,14 +399,7 @@ def ask(prompt, images=None, json_mode=False, temperature=0.7, retries=3,
                     model_index > 0
                     and _canonical_model_name(model) != _canonical_model_name(models[0])
                 )
-                long_overload_retry = status in (503, 504) and (no_fallback or using_fallback_model)
-                if long_overload_retry and attempt >= max(0, int(config.RETRY_503_MAX)):
-                    raise RuntimeError(
-                        "Gemini is experiencing temporary Google service overload "
-                        f"(HTTP {status}) after {attempt} retries. Rerunning later is safe "
-                        "because successful steps are cached. Original error: "
-                        f"{type(error).__name__}: {_redact_error(error)}"
-                    ) from error
+                long_overload_retry = status == 503
                 if _is_timeout(error):
                     same_model_retries = min(TIMEOUT_SAME_MODEL_RETRIES, attempts - 1)
                     if attempt >= same_model_retries:
@@ -396,7 +412,8 @@ def ask(prompt, images=None, json_mode=False, temperature=0.7, retries=3,
                         ) from error
                 if not _is_retryable(error):
                     _raise_provider_error(error, model)
-                if not long_overload_retry and attempt == attempts - 1:
+                retry_limit = min(max(0, int(config.RETRY_503_MAX)), attempts - 1) if long_overload_retry else attempts - 1
+                if attempt >= retry_limit:
                     if model_index + 1 < len(models):
                         break
                     _raise_provider_error(error, model)
@@ -420,7 +437,9 @@ def ask(prompt, images=None, json_mode=False, temperature=0.7, retries=3,
                 time.sleep(delay)
                 attempt += 1
         model_index += 1
-    raise RuntimeError("No available Gemini model remains after retries or circuit-breaker checks.")
+    if models and all(item in _unavailable_models for item in models):
+        raise RuntimeError("Model unavailable: both configured Gemini models are unavailable or not permitted.")
+    raise RuntimeError("Gemini request failed after retries; check whether the issue is a rate limit or timeout.")
 
 
 def _strip_json_fence(raw):

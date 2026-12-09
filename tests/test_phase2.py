@@ -8,6 +8,14 @@ from core import audio, brief, extract, llm, persona_react, personas
 from scripts import try_brief
 
 
+@pytest.fixture(autouse=True)
+def reset_llm_routing():
+    llm.reset_model_routing()
+    llm._unavailable_models.clear()
+    llm._model_failures.clear()
+    llm._model_circuit_until.clear()
+
+
 def test_silent_brief_removes_audio_without_api_call(monkeypatch):
     monkeypatch.setattr(llm, "ask_json", lambda *a, **k: pytest.fail("must not call model"))
     source = {"on_screen_text": "hello", "has_captions": True, "transcript": "spoken",
@@ -185,7 +193,7 @@ def test_fallback_model_after_retries(monkeypatch):
     monkeypatch.setattr(llm, "_get_client", lambda: SimpleNamespace(models=models))
     monkeypatch.setattr(llm.time, "sleep", lambda _: None)
     assert llm.ask("x", retries=2) == "ok"
-    assert models.models == ["main", "fallback"]
+    assert models.models == ["main", "main", "fallback"]
 
 
 def test_persona_data_is_24_valid_entries():

@@ -168,6 +168,18 @@ def _key(video, model, root=ROOT, context=None, niche=None):
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _vision_failure_message(errors):
+    details = " ".join(str(item.get("error", "")) for item in errors
+                       if isinstance(item, dict) and item.get("stage") == "vision_brief").lower()
+    if "model unavailable" in details or "not permitted" in details or "not found" in details:
+        return "Model unavailable: the configured model(s) could not process this brief."
+    if "rate limit" in details or "429" in details:
+        return "Rate limit reached: the configured model(s) are unavailable at the current request quota."
+    if "timed out" in details or "timeout" in details:
+        return "Timed out: the configured model(s) failed to respond before the request deadline."
+    return "The vision brief could not be completed because both configured models failed."
+
+
 def _vision_brief_failure_result(context, errors, niche=None):
     from core.personas import load_personas
 
@@ -190,7 +202,7 @@ def _vision_brief_failure_result(context, errors, niche=None):
         "label": "Virality potential estimate", "core_resonance": None,
         "core_resonance_spread": None, "confidence": None, "crossover_score": None,
         "final_score": None, "reach_tier": "Incomplete - rerun",
-        "tier_note": "vision brief failed; rerun to complete the estimate",
+        "tier_note": _vision_failure_message(errors),
         "gate_passed": None, "personas_intended": 0, "personas_scored": 0,
         "personas_failed": [], "complete": False, "scoring_status": "skipped",
         "failure_stage": "vision_brief",
@@ -202,6 +214,7 @@ def _vision_brief_failure_result(context, errors, niche=None):
 
 def run(video_path, out_path, use_cache=True, retry_failed=None, context=None, niche=None,
         retry_suggestions=False):
+    llm.reset_model_routing()
     video_path, out_path = Path(video_path), Path(out_path)
     allowed_niches = framework._load()["niche_category_enum"]
     if niche is not None and niche not in allowed_niches:

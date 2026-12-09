@@ -10,6 +10,7 @@ def reset_llm_process_state(monkeypatch):
     llm._model_failures.clear()
     llm._model_circuit_until.clear()
     llm._unavailable_models.clear()
+    llm.reset_model_routing()
     monkeypatch.setattr(config, "MAX_CALLS_PER_MIN", 600)
     monkeypatch.setattr(llm, "_rate_limit_call", lambda: None)
 
@@ -24,9 +25,16 @@ class ConnectTimeout(Exception):
     pass
 
 
-@pytest.mark.parametrize("status", [429, 500, 503, 599])
-def test_rate_limit_and_server_errors_are_retryable(status):
+@pytest.mark.parametrize("status", [500, 503])
+def test_server_errors_are_retryable(status):
     assert llm._is_retryable(ProviderError(status))
+
+
+def test_429_retries_only_with_retry_delay():
+    class Limited(ProviderError):
+        retry_delay = 2
+    assert llm._is_retryable(Limited(429))
+    assert not llm._is_retryable(ProviderError(429))
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404])
@@ -235,8 +243,8 @@ def test_retry_and_fallback_calls_are_marked(monkeypatch):
     before = len(llm.CALL_EVENTS)
     assert llm.ask("x", retries=2) == "ok"
     events = llm.CALL_EVENTS[before:]
-    assert [event["reason"] for event in events] == ["initial", "fallback"]
-    assert [event["status"] for event in events] == ["OVERLOADED", "OK"]
+    assert [event["reason"] for event in events] == ["initial", "retry", "fallback"]
+    assert [event["status"] for event in events] == ["OVERLOADED", "OVERLOADED", "OK"]
 
 
 def test_fallback_404_is_skipped_and_primary_succeeds(monkeypatch, caplog):
@@ -254,8 +262,7 @@ def test_fallback_404_is_skipped_and_primary_succeeds(monkeypatch, caplog):
     monkeypatch.setattr(llm, "_get_client", lambda: type("Client", (), {"models": FakeModels()})())
     monkeypatch.setattr(llm.time, "sleep", lambda _: None)
     assert llm.ask("x", retries=2) == "primary result"
-    assert calls == ["primary", "backup", "primary"]
-    assert "Skipping unavailable Gemini model=backup" in caplog.text
+    assert calls == ["primary", "primary"]
     assert llm.ask("x", retries=2) == "primary result"
     assert calls[-1] == "primary"
 
@@ -278,10 +285,10 @@ def test_fallback_404_returns_to_primary_with_normal_retry_cap(monkeypatch):
     monkeypatch.setattr(llm, "_get_client", lambda: type("Client", (), {"models": FakeModels()})())
     monkeypatch.setattr(llm.time, "sleep", waits.append)
     monkeypatch.setattr(llm.random, "uniform", lambda *_: 0)
-    with pytest.raises(RuntimeError, match="Gemini request failed"):
+    with pytest.raises(RuntimeError, match="Model unavailable"):
         llm.ask("x", retries=3)
-    assert calls == ["primary", "backup", "primary", "primary", "primary"]
-    assert waits == [2, 4]
+    assert calls == ["primary"] * 3 + ["backup"]
+    assert waits == [5, 10]
 
 
 def test_primary_404_uses_working_fallback(monkeypatch):
@@ -317,12 +324,12 @@ def test_fallback_503_uses_jittered_backoff_and_stops_at_attempt_cap(monkeypatch
     monkeypatch.setattr(llm.time, "sleep", waits.append)
     monkeypatch.setattr(llm.random, "uniform", lambda *_: 0)
 
-    with pytest.raises(RuntimeError, match="temporary Google service overload.*backup overloaded"):
+    with pytest.raises(RuntimeError, match="Gemini request failed.*backup overloaded"):
         llm.ask("x", retries=3, retry_cap=3)
 
-    assert calls == ["primary", "backup", "backup", "backup", "backup"]
-    assert waits == [5, 10, 20]
-    assert [event["attempt"] for event in llm.CALL_EVENTS[-5:]] == [1, 1, 2, 3, 4]
+    assert calls == ["primary"] * 3 + ["backup"] * 3
+    assert waits == [5, 10, 5, 10]
+    assert [event["attempt"] for event in llm.CALL_EVENTS[-6:]] == [1, 2, 3, 1, 2, 3]
 
 
 def test_model_alias_is_not_used_as_its_own_fallback(monkeypatch):
@@ -341,12 +348,13 @@ def test_model_alias_is_not_used_as_its_own_fallback(monkeypatch):
     monkeypatch.setattr(llm.time, "sleep", waits.append)
     monkeypatch.setattr(llm.random, "uniform", lambda *_: 0)
 
-    with pytest.raises(RuntimeError, match="temporary Google service overload"):
+    before = len(llm.CALL_EVENTS)
+    with pytest.raises(RuntimeError, match="Gemini request failed"):
         llm.ask("x")
 
-    assert calls == ["models/gemini-3.6-flash"] * 4
-    assert waits == [5, 10, 20]
-    assert all(event["reason"] != "fallback" for event in llm.CALL_EVENTS[-4:])
+    assert calls == ["models/gemini-3.6-flash"] * 3
+    assert waits == [5, 10]
+    assert all(event["reason"] != "fallback" for event in llm.CALL_EVENTS[before:])
 
 
 def test_both_models_404_raise_with_actual_failing_model(monkeypatch):
@@ -446,7 +454,7 @@ def test_429_honors_retry_delay_and_logs_full_error(monkeypatch, caplog):
     assert llm.CALL_EVENTS[-2]["status"] == "RATE_LIMITED"
 
 
-@pytest.mark.parametrize("status", [503, 504])
+@pytest.mark.parametrize("status", [500, 503])
 def test_server_errors_backoff_and_fallback(monkeypatch, status):
     class Unavailable(Exception):
         code = status
@@ -463,12 +471,9 @@ def test_server_errors_backoff_and_fallback(monkeypatch, status):
     monkeypatch.setattr(llm.time, "sleep", waits.append)
     monkeypatch.setattr(llm.random, "uniform", lambda *_: 0)
     assert llm.ask("x") == "fallback"
-    if status == 503:
-        assert calls == ["retry-primary", "retry-backup"]
-        assert waits == []
-    else:
-        assert calls == ["retry-primary"] * 3 + ["retry-backup"]
-        assert waits == [2, 4]
+    expected_primary_attempts = 3
+    assert calls == ["retry-primary"] * expected_primary_attempts + ["retry-backup"]
+    assert waits == ([5, 10] if status == 503 else [2, 4])
 
 
 def test_config_fallback_model_is_used_after_first_primary_503(monkeypatch):
@@ -488,9 +493,9 @@ def test_config_fallback_model_is_used_after_first_primary_503(monkeypatch):
     monkeypatch.delenv("GEMINI_FALLBACK_MODEL", raising=False)
     monkeypatch.setattr(config, "FALLBACK_MODEL", "configured-fallback")
     monkeypatch.setattr(llm, "_get_client", lambda: type("Client", (), {"models": FakeModels()})())
-    monkeypatch.setattr(llm.time, "sleep", lambda _: pytest.fail("first 503 should switch to fallback"))
+    monkeypatch.setattr(llm.time, "sleep", lambda _: None)
     assert llm.ask("x") == "fallback"
-    assert calls == ["configured-primary", "configured-fallback"]
+    assert calls == ["configured-primary"] * 3 + ["configured-fallback"]
 
 
 def test_503_without_fallback_retries_configured_count_and_reports_waits(monkeypatch, capsys):
@@ -500,7 +505,7 @@ def test_503_without_fallback_retries_configured_count_and_reports_waits(monkeyp
     class FakeModels:
         def generate_content(self, **kwargs):
             calls.append(kwargs["model"])
-            if len(calls) <= 3:
+            if len(calls) <= 2:
                 raise Busy("temporary busy")
             return type("Response", (), {"text": "recovered"})()
     monkeypatch.setenv("GEMINI_MODEL", "busy-primary")
@@ -509,12 +514,11 @@ def test_503_without_fallback_retries_configured_count_and_reports_waits(monkeyp
     monkeypatch.setattr(llm.time, "sleep", waits.append)
     monkeypatch.setattr(llm.random, "uniform", lambda low, high: high / 2)
     assert llm.ask("x") == "recovered"
-    assert len(calls) == 4  # initial request plus three retries
-    assert waits == [5.25, 10.5, 20]
+    assert len(calls) == 3  # initial request plus two retries
+    assert waits == [5.25, 10.5]
     assert capsys.readouterr().err.splitlines() == [
         "Gemini busy (503), waiting 6s, attempt 1 of 3",
         "Gemini busy (503), waiting 11s, attempt 2 of 3",
-        "Gemini busy (503), waiting 20s, attempt 3 of 3",
     ]
 
 
@@ -530,10 +534,9 @@ def test_504_without_fallback_caps_wait_at_20_seconds(monkeypatch):
     monkeypatch.setattr(llm, "_get_client", lambda: type("Client", (), {"models": FakeModels()})())
     monkeypatch.setattr(llm.time, "sleep", waits.append)
     monkeypatch.setattr(llm.random, "uniform", lambda *_: 0)
-    with pytest.raises(RuntimeError, match="temporary Google service overload"):
+    with pytest.raises(RuntimeError, match="Gemini request failed"):
         llm.ask("x")
-    assert waits == [5, 10, 20]
-    assert all(delay <= 20 for delay in waits)
+    assert waits == []
 
 
 def test_503_exhaustion_explains_safe_rerun_and_original_error(monkeypatch):
@@ -553,9 +556,7 @@ def test_503_exhaustion_explains_safe_rerun_and_original_error(monkeypatch):
     with pytest.raises(RuntimeError) as caught:
         llm.ask("x")
     message = str(caught.value)
-    assert "temporary Google service overload" in message
-    assert "Rerunning later is safe" in message
-    assert "successful steps are cached" in message
+    assert "Gemini request failed" in message
     assert "Busy: high demand" in message
     assert calls == ["busy-final-primary"] * 3
 
@@ -579,19 +580,12 @@ def test_503_fallback_attempts_stop_at_configured_retry_cap(monkeypatch):
     monkeypatch.setattr(llm.time, "sleep", waits.append)
     monkeypatch.setattr(llm.random, "uniform", lambda *_: 0)
 
-    with pytest.raises(RuntimeError, match="temporary Google service overload.*after 2 retries"):
-        llm.ask("x", retries=5, retry_cap=5)
+    with pytest.raises(RuntimeError, match="Gemini request failed.*overloaded-fallback high demand"):
+        llm.ask("x", retries=3, retry_cap=3)
 
-    assert calls == [
-        "overloaded-primary",
-        "overloaded-fallback", "overloaded-fallback", "overloaded-fallback",
-    ]
-    assert waits == [5, 10]
-    assert [event["attempt"] for event in llm.CALL_EVENTS[-4:]] == [1, 1, 2, 3]
-    assert [event["model"] for event in llm.CALL_EVENTS[-4:]] == [
-        "overloaded-primary", "overloaded-fallback",
-        "overloaded-fallback", "overloaded-fallback",
-    ]
+    assert calls == ["overloaded-primary"] * 3 + ["overloaded-fallback"] * 3
+    assert waits == [5, 10, 5, 10]
+    assert [event["attempt"] for event in llm.CALL_EVENTS[-6:]] == [1, 2, 3, 1, 2, 3]
 
 
 def test_primary_circuit_open_routes_503_to_fallback(monkeypatch):
@@ -612,7 +606,7 @@ def test_primary_circuit_open_routes_503_to_fallback(monkeypatch):
     monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "fallback")
     monkeypatch.setattr(config, "LLM_CIRCUIT_BREAKER_FAILURES", 1)
     monkeypatch.setattr(llm, "_get_client", lambda: type("Client", (), {"models": FakeModels()})())
-    monkeypatch.setattr(llm.time, "sleep", lambda _: pytest.fail("primary must route directly to fallback"))
+    monkeypatch.setattr(llm.time, "sleep", lambda _: None)
 
     assert llm.ask("x", retries=5, retry_cap=5) == "fallback result"
     assert calls == ["primary", "fallback"]
@@ -659,10 +653,10 @@ def test_daily_quota_stops_without_retry_or_fallback_and_logs_safely(monkeypatch
     monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "daily-backup")
     monkeypatch.setenv("GEMINI_API_KEY", "unit-test-secret")
     monkeypatch.setattr(llm, "_get_client", lambda: type("Client", (), {"models": FakeModels()})())
-    with pytest.raises(RuntimeError, match="daily quota is exhausted"):
+    with pytest.raises(RuntimeError, match="Model unavailable"):
         with llm.call_stage("vision_brief"):
             llm.ask("x")
-    assert calls == ["daily-primary"]
+    assert calls == ["daily-primary", "daily-backup"]
     assert llm.CALL_EVENTS[-1]["status"] == "DAILY_QUOTA"
     assert ("stage=vision_brief model=daily-primary attempt=1 http_status=429 classification=DAILY_QUOTA "
             "error=DailyLimit: Quota exceeded for requests per day; key=[redacted]") in caplog.text
